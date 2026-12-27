@@ -11,7 +11,6 @@ import yt_dlp
 from flask import Flask, Response, jsonify, redirect, render_template_string, request, session
 from itsdangerous import BadData, URLSafeTimedSerializer
 
-PASSWORD = os.environ.get("APP_PASSWORD")
 PROXY = os.environ.get("YT_PROXY") or None
 
 app = Flask(__name__)
@@ -74,26 +73,16 @@ def qualities(info, page_url):
 
 @app.route("/", methods=["GET", "POST"])
 def home():
-    error = ""
     if request.method == "POST":
-        given = request.form.get("password", "").encode()
-        if PASSWORD and secrets.compare_digest(given, PASSWORD.encode()):
-            session["ok"] = True
-            return redirect("/")
-        error = "Galat password." if PASSWORD else "Server par APP_PASSWORD set karo."
-    return render_template_string(PAGE, ok=session.get("ok"), error=error)
-
-
-@app.post("/logout")
-def logout():
-    session.clear()
-    return redirect("/")
+        session["ok"] = True
+        return redirect("/")
+    return render_template_string(PAGE, ok=session.get("ok"))
 
 
 @app.post("/api/video")
 def video():
     if not session.get("ok"):
-        return jsonify(error="Pehle login karo."), 401
+        return jsonify(error="Pehle 18+ confirm karo."), 401
     url = str((request.get_json(silent=True) or {}).get("url", "")).strip()
     if not is_public_url(url):
         return jsonify(error="Sahi video link daalo (http/https)."), 400
@@ -125,7 +114,7 @@ def fetch(url, headers):
 @app.get("/stream")
 def stream():
     if not session.get("ok"):
-        return "Login required", 401
+        return "18+ confirm karo", 401
     try:
         data = signer.loads(request.args.get("t", ""), max_age=6 * 3600)
     except BadData:
@@ -181,11 +170,8 @@ button{cursor:pointer}
 <body><main>
 <h1>Link Player</h1>
 {% if not ok %}
-<form method="post">
-  <input type="password" name="password" placeholder="Password" aria-label="Password" required autofocus>
-  <button class="go">Login</button>
-</form>
-<p role="alert">{{ error }}</p>
+<p>Ye player sirf 18 saal ya usse bade logon ke liye hai.</p>
+<form method="post"><button class="go">Main 18+ hoon, aage badho</button></form>
 {% else %}
 <video id="v" controls muted playsinline></video>
 <form id="f">
@@ -194,7 +180,6 @@ button{cursor:pointer}
 </form>
 <label>Quality <select id="q" disabled></select></label>
 <p id="msg" role="status"></p>
-<form method="post" action="/logout"><button>Logout</button></form>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.13/hls.min.js"></script>
 <script>
 const $ = id => document.getElementById(id), v = $("v");
