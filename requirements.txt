@@ -1,2 +1,4 @@
-flask
-gunicorn
+flask>=3.0
+requests>=2.31
+yt-dlp
+gunicorn>=22
