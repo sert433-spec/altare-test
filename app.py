@@ -19,7 +19,8 @@ app = Flask(__name__)
 ROOT = Path(tempfile.gettempdir()) / "ytdl_app"
 ROOT.mkdir(exist_ok=True)
 JOBS = {}
-HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
+SITES = ("youtube.com", "youtu.be", "pinterest.com", "instagram.com",
+         "facebook.com", "fb.watch", "x.com", "twitter.com", "reddit.com", "vimeo.com")
 MP3_QUALITIES = [320, 256, 192, 128]
 MAX_MINUTES = int(os.environ.get("MAX_MINUTES", "60"))
 MAX_JOBS = int(os.environ.get("MAX_JOBS", "2"))
@@ -35,8 +36,8 @@ def ffmpeg_path():
 
 def check_url(url):
     p = urlparse(url)
-    if p.scheme not in ("http", "https") or p.hostname not in HOSTS:
-        raise ValueError("Enter a valid YouTube link.")
+    if p.scheme not in ("http", "https") or not any((p.hostname or "") == d or (p.hostname or "").endswith("." + d) for d in SITES):
+        raise ValueError("Unsupported link. Use a full link from: " + ", ".join(SITES))
     return url
 
 
@@ -56,8 +57,12 @@ def cleanup():
 def info():
     try:
         url = check_url(request.json.get("url", "").strip())
-        with yt_dlp.YoutubeDL({"quiet": True, "noplaylist": True}) as y:
+        with yt_dlp.YoutubeDL({"quiet": True, "noplaylist": True, "playlist_items": "1"}) as y:
             v = y.extract_info(url, download=False)
+        if v.get("entries") is not None:
+            v = next((e for e in v["entries"] if e), None)
+            if not v:
+                raise ValueError("No video found at this link.")
     except Exception as e:
         return jsonify(error=clean_error(e)), 400
 
@@ -69,8 +74,10 @@ def info():
     heights = {}
     for f in formats:
         h = f.get("height")
-        if h and h >= 144 and f.get("vcodec") not in (None, "none"):
+        if h and h >= 144 and f.get("vcodec") != "none":
             heights[h] = max(heights.get(h, 0), size(f))
+    if not heights:
+        heights[4320] = 0  # site gives no resolution: offer best available
     return jsonify(
         title=v.get("title"), channel=v.get("uploader"), thumb=v.get("thumbnail"),
         duration=dur,
@@ -94,11 +101,11 @@ def run_job(jid, url, kind, quality):
             job["text"] = "Preparing your file, please wait"
 
     opts = {
-        "quiet": True, "noprogress": True, "noplaylist": True,
+        "quiet": True, "noprogress": True, "noplaylist": True, "playlist_items": "1",
         "outtmpl": str(folder / "%(title).80B.%(ext)s"),
         "progress_hooks": [progress], "ffmpeg_location": ffmpeg_path(),
         "match_filter": yt_dlp.utils.match_filter_func(
-            f"!is_live & duration <= {MAX_MINUTES * 60}"),
+            f"!is_live & duration <=? {MAX_MINUTES * 60}"),
     }
     if kind == "mp3":
         opts["format"] = "bestaudio/best"
@@ -106,7 +113,7 @@ def run_job(jid, url, kind, quality):
                                    "preferredcodec": "mp3",
                                    "preferredquality": str(quality)}]
     else:
-        opts["format"] = f"bv*[height<={quality}]+ba/b[height<={quality}]"
+        opts["format"] = f"bv*[height<={quality}]+ba/b[height<={quality}]/b"
         opts["format_sort"] = ["res", "vcodec:h264", "acodec:aac"]
         opts["merge_output_format"] = "mp4"
     try:
@@ -165,7 +172,7 @@ def home():
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>YT Downloader</title>
+<title>Video Downloader</title>
 <style>
 :root{--bg:#eef1f6;--card:#fff;--ink:#172033;--mute:#5d677b;--line:#d5dbe6;--accent:#3443d6;color-scheme:light dark}
 @media(prefers-color-scheme:dark){:root{--bg:#10162a;--card:#19213a;--ink:#edf0fa;--mute:#a5aec6;--line:#313b5c;--accent:#7c89ff}}
@@ -193,12 +200,12 @@ progress{width:100%;height:12px;accent-color:var(--accent)}
 .err{color:#d9364c;margin-top:12px;overflow-wrap:anywhere}
 [hidden]{display:none!important}
 </style></head><body><main>
-<h1>YouTube downloader</h1>
+<h1>Video downloader</h1>
 <p>Paste a link, pick a quality, and download.</p>
 
 <div class="card">
   <form class="row" id="form">
-    <input id="url" type="url" placeholder="https://youtu.be/..." aria-label="YouTube link" required>
+    <input id="url" type="url" placeholder="Paste a video link" aria-label="Video link" required>
     <button id="find">Find video</button>
   </form>
   <div class="err" id="err" role="alert" hidden></div>
@@ -244,7 +251,7 @@ function render() {
   $('quals').replaceChildren(...list.map(o => {
     const b = document.createElement('button'), s = document.createElement('small');
     b.type = 'button';
-    b.textContent = o.q + (kind === 'video' ? 'p' : ' kbps');
+    b.textContent = kind !== 'video' ? o.q + ' kbps' : o.q === 4320 ? 'Best' : o.q + 'p';
     s.textContent = mb(o.size);
     b.append(s);
     b.setAttribute('aria-pressed', o.q === quality);
