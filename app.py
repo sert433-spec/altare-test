@@ -40,7 +40,6 @@ def extract(url):
     opts = {
         "noplaylist": True, "quiet": True, "no_warnings": True,
         "socket_timeout": 30, "retries": 5, "extractor_retries": 3,
-        "allowed_extractors": ["default", "-generic"],
     }
     if PROXY:
         opts["proxy"] = PROXY
