@@ -8,9 +8,10 @@ Run:
 
 Only download your own content or content you have permission to use.
 """
-import os, shutil, tempfile, threading, time, uuid
+import os, re, shutil, tempfile, threading, time, uuid
 from pathlib import Path
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 from flask import Flask, jsonify, request, send_file
 import yt_dlp
@@ -34,8 +35,20 @@ def ffmpeg_path():
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
+def expand_pin(url):
+    """Turn a pin.it short link into the full Pinterest pin link."""
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urlopen(req, timeout=15) as r:
+        found = re.search(r"pinterest\.[a-z.]+/pin/(?:[^/?]*--)?(\d+)", r.geturl())
+    if not found:
+        raise ValueError("Could not open this pin.it link.")
+    return f"https://www.pinterest.com/pin/{found.group(1)}/"
+
+
 def check_url(url):
     p = urlparse(url)
+    if p.scheme in ("http", "https") and p.hostname == "pin.it":
+        return expand_pin(url)
     if p.scheme not in ("http", "https") or not any((p.hostname or "") == d or (p.hostname or "").endswith("." + d) for d in SITES):
         raise ValueError("Unsupported link. Use a full link from: " + ", ".join(SITES))
     return url
