@@ -8,7 +8,7 @@ Run:
 
 Only download your own content or content you have permission to use.
 """
-import shutil, tempfile, threading, time, uuid
+import hmac, os, shutil, tempfile, threading, time, uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -21,6 +21,21 @@ ROOT.mkdir(exist_ok=True)
 JOBS = {}
 HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 MP3_QUALITIES = [320, 256, 192, 128]
+PASSWORD = os.environ.get("APP_PASSWORD", "")
+REQUIRE_PASSWORD = os.environ.get("REQUIRE_PASSWORD") == "1"
+MAX_MINUTES = int(os.environ.get("MAX_MINUTES", "60"))
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "2"))
+
+
+@app.before_request
+def protect():
+    if not PASSWORD:
+        if REQUIRE_PASSWORD:
+            return "Set the APP_PASSWORD environment variable on your server.", 503
+        return
+    auth = request.authorization
+    if not auth or not hmac.compare_digest((auth.password or "").encode(), PASSWORD.encode()):
+        return "Password required", 401, {"WWW-Authenticate": 'Basic realm="Downloader"'}
 
 
 def ffmpeg_path():
@@ -95,6 +110,8 @@ def run_job(jid, url, kind, quality):
         "quiet": True, "noprogress": True, "noplaylist": True,
         "outtmpl": str(folder / "%(title).80B.%(ext)s"),
         "progress_hooks": [progress], "ffmpeg_location": ffmpeg_path(),
+        "match_filter": yt_dlp.utils.match_filter_func(
+            f"!is_live & duration <= {MAX_MINUTES * 60}"),
     }
     if kind == "mp3":
         opts["format"] = "bestaudio/best"
@@ -108,7 +125,9 @@ def run_job(jid, url, kind, quality):
     try:
         with yt_dlp.YoutubeDL(opts) as y:
             y.download([url])
-        files = [f for f in folder.iterdir() if f.suffix not in (".part", ".ytdl")]
+        files = [f for f in folder.glob("*") if f.suffix not in (".part", ".ytdl")]
+        if not files:
+            raise ValueError(f"Live videos and videos over {MAX_MINUTES} minutes are not allowed.")
         job["file"] = str(max(files, key=lambda f: f.stat().st_size))
         job.update(state="done", percent=100, text="Done")
     except Exception as e:
@@ -126,6 +145,8 @@ def download():
     except Exception as e:
         return jsonify(error=str(e)), 400
     cleanup()
+    if sum(j["state"] == "running" for j in JOBS.values()) >= MAX_JOBS:
+        return jsonify(error="Server is busy. Try again in a few minutes."), 429
     jid = uuid.uuid4().hex
     (ROOT / jid).mkdir()
     JOBS[jid] = {"state": "running", "percent": 0, "text": "Starting"}
@@ -286,4 +307,4 @@ $('go').onclick = async () => {
 </script></body></html>"""
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, threaded=True)
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 5000)), threaded=True)
