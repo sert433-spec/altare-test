@@ -1,180 +1,110 @@
 """
-YouTube to MP3 / Video downloader
+Link video player (runs only on your own computer)
 
-Setup (once):
-    pip install -U flask "yt-dlp[default,deno]" imageio-ffmpeg
-Run:
-    python app.py      ->  http://127.0.0.1:5000
-
-Only download your own content or content you have permission to use.
+Setup:  pip install -U flask requests "yt-dlp[default,deno]"
+Run:    python app.py     ->  http://127.0.0.1:5001
 """
-import os, re, shutil, tempfile, threading, time, uuid
-from pathlib import Path
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+import re, uuid
+from urllib.parse import urljoin, urlparse
 
-from flask import Flask, jsonify, request, send_file
+import requests
 import yt_dlp
+from flask import Flask, Response, abort, jsonify, request, stream_with_context
 
 app = Flask(__name__)
-ROOT = Path(tempfile.gettempdir()) / "ytdl_app"
-ROOT.mkdir(exist_ok=True)
-JOBS = {}
-SITES = ("youtube.com", "youtu.be", "pinterest.com", "instagram.com",
-         "facebook.com", "fb.watch", "x.com", "twitter.com", "reddit.com", "vimeo.com")
-MP3_QUALITIES = [320, 256, 192, 128]
-MAX_MINUTES = int(os.environ.get("MAX_MINUTES", "60"))
-MAX_JOBS = int(os.environ.get("MAX_JOBS", "2"))
+app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+SESSIONS = {}  # one entry per loaded video
 
 
-def ffmpeg_path():
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    import imageio_ffmpeg
-    return imageio_ffmpeg.get_ffmpeg_exe()
+def register(sid, url, headers):
+    """Only URLs registered here can be fetched through /stream."""
+    s = SESSIONS[sid]
+    if url not in s["ids"]:
+        s["ids"][url] = str(len(s["urls"]))
+        s["urls"].append((url, headers))
+    return f"/stream/{sid}/{s['ids'][url]}"
 
 
-def expand_pin(url):
-    """Turn a pin.it short link into the full Pinterest pin link."""
-    req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urlopen(req, timeout=15) as r:
-        found = re.search(r"pinterest\.[a-z.]+/pin/(?:[^/?]*--)?(\d+)", r.geturl())
-    if not found:
-        raise ValueError("Could not open this pin.it link.")
-    return f"https://www.pinterest.com/pin/{found.group(1)}/"
-
-
-def check_url(url):
-    p = urlparse(url)
-    if p.scheme in ("http", "https") and p.hostname == "pin.it":
-        return expand_pin(url)
-    if p.scheme not in ("http", "https") or not any((p.hostname or "") == d or (p.hostname or "").endswith("." + d) for d in SITES):
-        raise ValueError("Unsupported link. Use a full link from: " + ", ".join(SITES))
-    return url
-
-
-def clean_error(e):
-    return str(e).replace("\x1b[0;31mERROR:\x1b[0m", "").replace("ERROR:", "").strip()[:250]
-
-
-def cleanup():
-    """Delete files older than 1 hour."""
-    for d in ROOT.iterdir():
-        if time.time() - d.stat().st_mtime > 3600:
-            shutil.rmtree(d, ignore_errors=True)
-            JOBS.pop(d.name, None)
-
-
-@app.post("/api/info")
-def info():
+@app.post("/api/load")
+def load():
+    url = (request.get_json(silent=True) or {}).get("url", "").strip()
+    if urlparse(url).scheme not in ("http", "https"):
+        return jsonify(error="Enter a valid video link."), 400
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True,
+            "socket_timeout": 30, "retries": 5, "extractor_retries": 3}
     try:
-        url = check_url(request.json.get("url", "").strip())
-        with yt_dlp.YoutubeDL({"quiet": True, "noplaylist": True, "playlist_items": "1"}) as y:
-            v = y.extract_info(url, download=False)
-        if v.get("entries") is not None:
-            v = next((e for e in v["entries"] if e), None)
-            if not v:
-                raise ValueError("No video found at this link.")
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            jar = ydl.cookiejar
     except Exception as e:
-        return jsonify(error=clean_error(e)), 400
+        return jsonify(error=re.sub(r"\x1b\[[0-9;]*m", "", str(e))[:300]), 400
 
-    dur = v.get("duration") or 0
-    size = lambda f: f.get("filesize") or f.get("filesize_approx") or 0
-    formats = v.get("formats", [])
-    audio = max((size(f) for f in formats
-                 if f.get("vcodec") == "none" and f.get("acodec") != "none"), default=0)
-    heights = {}
-    for f in formats:
-        h = f.get("height")
-        if h and h >= 144 and f.get("vcodec") != "none":
-            heights[h] = max(heights.get(h, 0), size(f))
-    if not heights:
-        heights[4320] = 0  # site gives no resolution: offer best available
-    return jsonify(
-        title=v.get("title"), channel=v.get("uploader"), thumb=v.get("thumbnail"),
-        duration=dur,
-        video=[{"q": h, "size": s + audio if s else 0}
-               for h, s in sorted(heights.items(), reverse=True)],
-        audio=[{"q": k, "size": k * 125 * dur} for k in MP3_QUALITIES],
-    )
+    best = {}  # height -> (score, format)
+    for f in info.get("formats") or [info]:
+        proto = f.get("protocol") or ""
+        hls = proto.startswith("m3u8")
+        if not f.get("url") or not (hls or proto in ("http", "https")):
+            continue
+        if f.get("vcodec") == "none" or f.get("acodec") == "none":
+            continue  # browser needs video and audio together
+        if not hls and f.get("ext") not in ("mp4", "webm"):
+            continue
+        h = f.get("height") or 0
+        score = (not hls, f.get("tbr") or 0)
+        if h not in best or score > best[h][0]:
+            best[h] = (score, f)
+    if not best:
+        return jsonify(error="No browser-playable format found for this link."), 400
+
+    if len(SESSIONS) >= 10:
+        SESSIONS.pop(next(iter(SESSIONS)))
+    sid = uuid.uuid4().hex
+    http = requests.Session()
+    http.cookies = jar
+    SESSIONS[sid] = {"http": http, "urls": [], "ids": {}}
+
+    qualities = []
+    for h, (_, f) in sorted(best.items(), reverse=True):
+        headers = dict(f.get("http_headers") or {})
+        headers.setdefault("Referer", url)
+        qualities.append({
+            "label": f"{h}p" if h else "Auto",
+            "src": register(sid, f["url"], headers),
+            "hls": (f.get("protocol") or "").startswith("m3u8"),
+        })
+    return jsonify(title=info.get("title") or "Video", qualities=qualities)
 
 
-def run_job(jid, url, kind, quality):
-    job, folder = JOBS[jid], ROOT / jid
-
-    def progress(d):
-        if d["status"] == "downloading":
-            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            if total:
-                job["percent"] = min(100, d["downloaded_bytes"] * 100 / total)
-            part = "Audio" if d["info_dict"].get("vcodec") == "none" else "Video"
-            job["text"] = f"Downloading {part.lower()}"
-        elif d["status"] == "finished":
-            job["text"] = "Preparing your file, please wait"
-
-    opts = {
-        "quiet": True, "noprogress": True, "noplaylist": True, "playlist_items": "1",
-        "outtmpl": str(folder / "%(title).80B.%(ext)s"),
-        "progress_hooks": [progress], "ffmpeg_location": ffmpeg_path(),
-        "match_filter": yt_dlp.utils.match_filter_func(
-            f"!is_live & duration <=? {MAX_MINUTES * 60}"),
-    }
-    if kind == "mp3":
-        opts["format"] = "bestaudio/best"
-        opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
-                                   "preferredcodec": "mp3",
-                                   "preferredquality": str(quality)}]
-    else:
-        opts["format"] = f"bv*[height<={quality}]+ba/b[height<={quality}]/b"
-        opts["format_sort"] = ["res", "vcodec:h264", "acodec:aac"]
-        opts["merge_output_format"] = "mp4"
+@app.get("/stream/<sid>/<int:n>")
+def stream(sid, n):
+    s = SESSIONS.get(sid)
+    if not s or n >= len(s["urls"]):
+        abort(404)
+    url, headers = s["urls"][n]
+    send = dict(headers)
+    send["Accept-Encoding"] = "identity"
+    if "Range" in request.headers:
+        send["Range"] = request.headers["Range"]
     try:
-        with yt_dlp.YoutubeDL(opts) as y:
-            y.download([url])
-        files = [f for f in folder.glob("*") if f.suffix not in (".part", ".ytdl")]
-        if not files:
-            raise ValueError(f"Live videos and videos over {MAX_MINUTES} minutes are not allowed.")
-        job["file"] = str(max(files, key=lambda f: f.stat().st_size))
-        job.update(state="done", percent=100, text="Done")
-    except Exception as e:
-        job.update(state="error", text=clean_error(e))
+        r = s["http"].get(url, headers=send, stream=True, timeout=30)
+    except requests.RequestException:
+        abort(502)
 
+    kind = r.headers.get("Content-Type", "")
+    if r.ok and ("mpegurl" in kind.lower() or urlparse(r.url).path.endswith(".m3u8")):
+        local = lambda u: register(sid, urljoin(r.url, u), headers)
+        out = []
+        for line in r.text.splitlines():
+            if line.startswith("#"):
+                line = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{local(m[1])}"', line)
+            elif line.strip():
+                line = local(line.strip())
+            out.append(line)
+        return Response("\n".join(out), mimetype="application/vnd.apple.mpegurl")
 
-@app.post("/api/download")
-def download():
-    try:
-        data = request.json
-        url = check_url(data.get("url", "").strip())
-        kind, quality = data.get("kind"), int(data.get("quality"))
-        if kind not in ("mp3", "video"):
-            raise ValueError("Invalid format.")
-    except Exception as e:
-        return jsonify(error=str(e)), 400
-    cleanup()
-    if sum(j["state"] == "running" for j in JOBS.values()) >= MAX_JOBS:
-        return jsonify(error="Server is busy. Try again in a few minutes."), 429
-    jid = uuid.uuid4().hex
-    (ROOT / jid).mkdir()
-    JOBS[jid] = {"state": "running", "percent": 0, "text": "Starting"}
-    threading.Thread(target=run_job, args=(jid, url, kind, quality), daemon=True).start()
-    return jsonify(id=jid)
-
-
-@app.get("/api/status/<jid>")
-def status(jid):
-    job = JOBS.get(jid)
-    if not job:
-        return jsonify(state="error", text="Job not found. Please try again."), 404
-    return jsonify({k: job[k] for k in ("state", "percent", "text")})
-
-
-@app.get("/api/file/<jid>")
-def get_file(jid):
-    job = JOBS.get(jid)
-    if not job or "file" not in job:
-        return "File not found", 404
-    return send_file(job["file"], as_attachment=True)
+    keep = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
+    return Response(stream_with_context(r.iter_content(64 * 1024)), r.status_code,
+                    {k: r.headers[k] for k in keep if k in r.headers})
 
 
 @app.get("/")
@@ -185,133 +115,97 @@ def home():
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Video Downloader</title>
+<title>Video Player</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.15/hls.min.js"></script>
 <style>
-:root{--bg:#eef1f6;--card:#fff;--ink:#172033;--mute:#5d677b;--line:#d5dbe6;--accent:#3443d6;color-scheme:light dark}
-@media(prefers-color-scheme:dark){:root{--bg:#10162a;--card:#19213a;--ink:#edf0fa;--mute:#a5aec6;--line:#313b5c;--accent:#7c89ff}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif;padding:32px 16px}
-main{max-width:620px;margin:auto}
-h1{font-size:2rem;line-height:1.2;margin:0 0 4px}
-p{margin:0;color:var(--mute)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-top:20px}
-.row{display:flex;gap:8px;flex-wrap:wrap}
-input{flex:1 1 240px;min-width:0;padding:12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:inherit;font:inherit}
-button,.save{padding:12px 18px;border:1px solid var(--accent);border-radius:8px;background:var(--accent);color:#fff;font:600 1rem system-ui,sans-serif;cursor:pointer;text-decoration:none;text-align:center}
-button:disabled{opacity:.55;cursor:wait}
-:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
-img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:8px}
-h2{font-size:1.1rem;margin:10px 0 0;overflow-wrap:anywhere}
-.tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:16px 0}
-.tabs button,.q button{background:transparent;color:var(--ink);border-color:var(--line)}
-.tabs button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
-.q{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin-bottom:16px}
-.q button small{display:block;font-weight:400;color:var(--mute)}
-.q button[aria-pressed=true]{border-color:var(--accent);box-shadow:inset 0 0 0 2px var(--accent)}
-.wide{width:100%;display:block}
-progress{width:100%;height:12px;accent-color:var(--accent)}
-.err{color:#d9364c;margin-top:12px;overflow-wrap:anywhere}
+body{margin:0;background:#0f1117;color:#edeff5;font:16px/1.5 system-ui,sans-serif;padding:20px 12px}
+main{max-width:900px;margin:auto}
+h1{font-size:1.5rem;margin:0 0 12px}
+h2{font-size:1.1rem;overflow-wrap:anywhere}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input{flex:1 1 220px;min-width:0}
+input,button,select{font:inherit;padding:10px 14px;border-radius:8px;border:1px solid #343a4d;background:#1a1e2a;color:inherit}
+button{cursor:pointer}
+button.main{background:#4657e8;border-color:#4657e8;font-weight:600}
+button:disabled{opacity:.5}
+video{display:block;width:100%;aspect-ratio:16/9;max-height:75vh;background:#000;border-radius:10px;margin:16px 0 10px}
+#msg{color:#ffb4b4;overflow-wrap:anywhere}
 [hidden]{display:none!important}
 </style></head><body><main>
-<h1>Video downloader</h1>
-<p>Paste a link, pick a quality, and download.</p>
-
-<div class="card">
-  <form class="row" id="form">
-    <input id="url" type="url" placeholder="Paste a video link" aria-label="Video link" required>
-    <button id="find">Find video</button>
-  </form>
-  <div class="err" id="err" role="alert" hidden></div>
-</div>
-
-<div class="card" id="result" hidden>
-  <img id="thumb" alt="">
-  <h2 id="title"></h2><p id="meta"></p>
-  <div class="tabs">
-    <button type="button" data-kind="video">Video (MP4)</button>
-    <button type="button" data-kind="mp3">Audio (MP3)</button>
+<h1>Video player</h1>
+<form class="row" id="form">
+  <input id="url" type="url" placeholder="Paste a video link" aria-label="Video link" required>
+  <button class="main" id="play">Play</button>
+</form>
+<p id="msg" role="status"></p>
+<section id="box" hidden>
+  <video id="v" controls muted playsinline></video>
+  <div class="row">
+    <button type="button" id="mute">Unmute</button>
+    <button type="button" id="back">-10 s</button>
+    <button type="button" id="fwd">+10 s</button>
+    <label>Quality <select id="q"></select></label>
+    <label>Speed <select id="speed"><option>0.5</option><option selected>1</option><option>1.25</option><option>1.5</option><option>2</option></select></label>
+    <button type="button" id="full">Fullscreen</button>
   </div>
-  <div class="q" id="quals"></div>
-  <button type="button" class="wide" id="go">Download</button>
-  <div id="status" hidden aria-live="polite">
-    <progress id="bar" max="100" value="0"></progress>
-    <p id="stext"></p>
-  </div>
-  <a class="save wide" id="save" hidden>Save file</a>
-</div>
+  <h2 id="title"></h2>
+</section>
 </main>
 <script>
-const $ = id => document.getElementById(id);
-let data, url, kind = 'video', quality;
+const $ = id => document.getElementById(id), v = $('v');
+let list = [], hls;
 
-async function api(path, body) {
-  const r = await fetch(path, body && {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-  const j = await r.json();
-  if (!r.ok) throw new Error(j.error || j.text);
-  return j;
+function stop() {
+  if (hls) { hls.destroy(); hls = null; }
+  v.pause(); v.removeAttribute('src'); v.load();
 }
-function fail(m) { $('err').textContent = m; $('err').hidden = !m; }
-function mb(n) { return n ? '~' + (n / 1048576).toFixed(1) + ' MB' : 'size unknown'; }
-function reset() { $('status').hidden = true; $('save').hidden = true; }
-function lock(on) {
-  document.querySelectorAll('button').forEach(b => b.disabled = on);
-  $('url').disabled = on;
+function start(i, time = 0) {
+  const q = list[i];
+  stop();
+  $('msg').textContent = '';
+  const ready = () => {
+    v.currentTime = time;
+    v.playbackRate = +$('speed').value;
+    v.play().catch(() => {});
+  };
+  v.addEventListener('loadedmetadata', ready, {once: true});
+  if (q.hls && window.Hls && Hls.isSupported()) {
+    hls = new Hls();
+    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) $('msg').textContent = 'Stream failed. Try another quality or load the link again.'; });
+    hls.loadSource(q.src);
+    hls.attachMedia(v);
+  } else {
+    v.src = q.src;
+  }
 }
-function render() {
-  document.querySelectorAll('[data-kind]').forEach(b => b.setAttribute('aria-pressed', b.dataset.kind === kind));
-  const list = kind === 'video' ? data.video : data.audio;
-  if (!list.some(o => o.q === quality)) quality = list[0]?.q;
-  $('quals').replaceChildren(...list.map(o => {
-    const b = document.createElement('button'), s = document.createElement('small');
-    b.type = 'button';
-    b.textContent = kind !== 'video' ? o.q + ' kbps' : o.q === 4320 ? 'Best' : o.q + 'p';
-    s.textContent = mb(o.size);
-    b.append(s);
-    b.setAttribute('aria-pressed', o.q === quality);
-    b.onclick = () => { quality = o.q; reset(); render(); };
-    return b;
-  }));
-  $('go').disabled = !quality;
-}
-document.querySelectorAll('[data-kind]').forEach(b => b.onclick = () => {
-  kind = b.dataset.kind; quality = undefined; reset(); render();
-});
+v.onerror = () => { if (v.getAttribute('src')) $('msg').textContent = 'This quality could not play. Try another one.'; };
 $('form').onsubmit = async e => {
   e.preventDefault();
-  url = $('url').value.trim();
-  fail(''); reset(); $('result').hidden = true;
-  lock(true); $('find').textContent = 'Searching...';
+  stop(); $('box').hidden = true;
+  $('play').disabled = true; $('msg').textContent = 'Loading...';
   try {
-    data = await api('/api/info', {url});
-    $('thumb').src = data.thumb || '';
-    $('title').textContent = data.title;
-    const d = data.duration;
-    $('meta').textContent = (data.channel || '') + ', ' + Math.floor(d / 60) + ':' + String(d % 60 | 0).padStart(2, '0');
-    lock(false); quality = undefined; render();
-    $('result').hidden = false;
-  } catch (e) { lock(false); fail(e.message); }
-  $('find').textContent = 'Find video';
+    const r = await fetch('/api/load', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({url: $('url').value})});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    list = d.qualities;
+    $('title').textContent = d.title;
+    $('q').replaceChildren(...list.map((q, i) => new Option(q.label, i)));
+    v.muted = true;
+    $('box').hidden = false;
+    $('url').value = '';
+    start(0);
+  } catch (err) { $('msg').textContent = err.message; }
+  $('play').disabled = false;
 };
-$('go').onclick = async () => {
-  fail(''); reset(); lock(true);
-  $('status').hidden = false; $('bar').value = 0; $('stext').textContent = 'Starting';
-  try {
-    const {id} = await api('/api/download', {url, kind, quality});
-    while (true) {
-      const s = await api('/api/status/' + id);
-      $('bar').value = s.percent;
-      $('stext').textContent = s.text + ' (' + Math.round(s.percent) + '%)';
-      if (s.state === 'error') throw new Error(s.text);
-      if (s.state === 'done') break;
-      await new Promise(r => setTimeout(r, 800));
-    }
-    $('save').href = '/api/file/' + id;
-    $('save').hidden = false;
-    $('save').click();
-  } catch (e) { $('status').hidden = true; fail(e.message); }
-  lock(false);
-};
+$('q').onchange = () => start(+$('q').value, v.currentTime);
+$('speed').onchange = () => v.playbackRate = +$('speed').value;
+$('mute').onclick = () => v.muted = !v.muted;
+v.onvolumechange = () => $('mute').textContent = v.muted ? 'Unmute' : 'Mute';
+$('back').onclick = () => v.currentTime -= 10;
+$('fwd').onclick = () => v.currentTime += 10;
+$('full').onclick = () => v.requestFullscreen ? v.requestFullscreen() : v.webkitEnterFullscreen();
 </script></body></html>"""
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 5000)), threaded=True)
+    app.run(host="127.0.0.1", port=5001, threaded=True)
