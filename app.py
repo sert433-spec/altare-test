@@ -91,7 +91,7 @@ def video():
         items = qualities(info, url)
     except yt_dlp.utils.DownloadError as e:
         app.logger.warning("yt-dlp: %s", e)
-        return jsonify(error="Video fetch nahi hua. Link check karo ya yt-dlp update karo."), 502
+        return jsonify(error=f"Video fetch nahi hua: {str(e)[:300]}"), 502
     if not items:
         return jsonify(error="Is link me browser par chalne wali quality nahi mili."), 404
     return jsonify(title=info.get("title", "Video"), qualities=items)
