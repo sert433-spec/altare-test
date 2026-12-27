@@ -8,7 +8,7 @@ Run:
 
 Only download your own content or content you have permission to use.
 """
-import hmac, os, shutil, tempfile, threading, time, uuid
+import os, shutil, tempfile, threading, time, uuid
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -21,21 +21,8 @@ ROOT.mkdir(exist_ok=True)
 JOBS = {}
 HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"}
 MP3_QUALITIES = [320, 256, 192, 128]
-PASSWORD = os.environ.get("APP_PASSWORD", "")
-REQUIRE_PASSWORD = os.environ.get("REQUIRE_PASSWORD") == "1"
 MAX_MINUTES = int(os.environ.get("MAX_MINUTES", "60"))
 MAX_JOBS = int(os.environ.get("MAX_JOBS", "2"))
-
-
-@app.before_request
-def protect():
-    if not PASSWORD:
-        if REQUIRE_PASSWORD:
-            return "Set the APP_PASSWORD environment variable on your server.", 503
-        return
-    auth = request.authorization
-    if not auth or not hmac.compare_digest((auth.password or "").encode(), PASSWORD.encode()):
-        return "Password required", 401, {"WWW-Authenticate": 'Basic realm="Downloader"'}
 
 
 def ffmpeg_path():
